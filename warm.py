@@ -247,25 +247,41 @@ def switched_off():
         return False
 
 
+_nudged = set()
+
+
 def nudge():
-    """Start another workflow at set times of day (optional NUDGE secret, JSON:
-    {"target": "owner/repo/workflow.yml", "token": "...", "windows": [[utc_hour, from_minute, to_minute], ...]}).
-    Silent: nothing about the target is printed."""
+    """Start other workflows at set times of day (optional NUDGE secret, JSON:
+    {"token": "...", "jobs": [{"target": "owner/repo/workflow.yml", "inputs": {...},
+                               "windows": [[utc_hour, from_minute, to_minute], ...]}, ...]}).
+    Each job starts at most once per window. Silent: nothing about the targets is printed."""
     raw = os.environ.get("NUDGE")
     if not raw:
         return
     try:
         cfg = json.loads(raw)
-        now = time.gmtime()
-        if not any(now.tm_hour == h and a <= now.tm_min < b for h, a, b in cfg["windows"]):
-            return
-        owner, repo, wf = cfg["target"].split("/", 2)
-        r = requests.post(f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{wf}/dispatches",
-                          headers={"Authorization": f"Bearer {cfg['token']}", "Accept": "application/vnd.github+json"},
-                          json={"ref": "main"}, timeout=30)
-        print("nudge", "ok" if r.status_code == 204 else f"failed {r.status_code}")
-    except Exception as e:
-        print("nudge failed", type(e).__name__)
+    except ValueError:
+        print("nudge config unreadable")
+        return
+    now = time.gmtime()
+    for n, job in enumerate(cfg.get("jobs", [])):
+        win = next((w for w in job["windows"] if now.tm_hour == w[0] and w[1] <= now.tm_min < w[2]), None)
+        if not win:
+            continue
+        key = (n, time.strftime("%Y-%m-%d", now), win[0], win[1])
+        if key in _nudged:
+            continue
+        try:
+            owner, repo, wf = job["target"].split("/", 2)
+            r = requests.post(f"https://api.github.com/repos/{owner}/{repo}/actions/workflows/{wf}/dispatches",
+                              headers={"Authorization": f"Bearer {cfg['token']}", "Accept": "application/vnd.github+json"},
+                              json={"ref": "main", "inputs": job.get("inputs", {})}, timeout=30)
+            ok = r.status_code == 204
+            print("nudge", n, "ok" if ok else f"failed {r.status_code}")
+            if ok:
+                _nudged.add(key)
+        except Exception as e:
+            print("nudge", n, "failed", type(e).__name__)
 
 
 def loop(minutes):
